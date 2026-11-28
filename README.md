@@ -13,9 +13,10 @@ An advanced IoT robotics project combining **real-time gas & smoke telemetry**, 
    - **Haptic Vibration Feedback**: Provides tactile clicks on phone touch controls and pulses during obstacle proximity or gas warnings.
    - **Zero Latency & Ping Monitor**: Live millisecond ping counter (e.g. `14 ms`).
 
-2. **🤖 Smart Autonomous Roaming & Trap Escape**:
-   - Cruises autonomously while monitoring distance via HC-SR04 ultrasonic radar.
-   - **Corner Trap & Stuck Escape Routine**: If trapped in a corner or tight space (> 2 rapid obstacle turnarounds), the rover automatically executes a multi-step escape sequence (extended reverse + 180° wide-spin sweep) before resuming forward patrol.
+2. **🤖 Smart Autonomous Roaming, Dual-IR Fusion & Trap Escape**:
+   - Combines **HC-SR04 Ultrasonic** (long-range front radar) with **Dual IR Obstacle Modules** (instant front-left & front-right corner detection).
+   - **Directional Evasion**: Steers right when the left IR sensor triggers, left when the right IR sensor triggers, and reverses/escapes on front or corner traps.
+   - **Manual Collision Guard**: Optional auto-brake in manual mode prevents driving forward into obstacles (toggleable in Settings).
 
 3. **💡 Headlight & Horn Controls**:
    - **Headlight LED Toggle (GPIO 15)**: For inspecting dark spaces, under furniture, or inside conduits.
@@ -53,6 +54,8 @@ An advanced IoT robotics project combining **real-time gas & smoke telemetry**, 
 | **GPIO 34** | MQ Sensor `A0` | Gas Concentration (ADC1_CH6, Wi-Fi safe input) |
 | **GPIO 5**  | HC-SR04 `TRIG` | Ultrasonic Trigger Output Pulse |
 | **GPIO 18** | HC-SR04 `ECHO` | Ultrasonic Echo Input Pulse |
+| **GPIO 19** | Left IR `OUT` | Front-Left IR Obstacle Sensor (Active-LOW) |
+| **GPIO 21** | Right IR `OUT` | Front-Right IR Obstacle Sensor (Active-LOW) |
 | **GPIO 15** | Headlight LED `(+)` | Night Exploration Spotlight / LED |
 | **GPIO 4**  | Active Buzzer `(+)` | Gas Leak Siren & Remote Horn |
 | **GPIO 2**  | Built-in LED | Visual Telemetry & Alarm Status |

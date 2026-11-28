@@ -363,6 +363,33 @@
       transition: width 0.25s ease, background 0.25s ease;
     }
 
+    .ir-indicators {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .ir-badge {
+      font-size: 0.65rem;
+      font-weight: 800;
+      text-align: center;
+      padding: 3px 6px;
+      border-radius: 6px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: var(--success);
+      letter-spacing: 0.4px;
+      transition: all 0.2s ease;
+    }
+
+    .ir-badge.blocked {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: var(--danger);
+      color: #fca5a5;
+      box-shadow: var(--danger-glow);
+    }
+
     /* Mode Switcher Tabs */
     .mode-tab-group {
       display: grid;
@@ -813,6 +840,10 @@
             <div class="bar-shell">
               <div class="bar-core" id="radarBar"></div>
             </div>
+            <div class="ir-indicators">
+              <div class="ir-badge" id="irLeftBadge">IR-L: CLEAR</div>
+              <div class="ir-badge" id="irRightBadge">IR-R: CLEAR</div>
+            </div>
           </div>
 
           <div class="radar-card">
@@ -850,7 +881,7 @@
         <div class="roam-panel" id="roamPanel">
           <strong>🛰️ AUTONOMOUS ROAMING ACTIVE</strong>
           <p style="margin-top: 4px; font-size: 0.75rem; opacity: 0.85;">
-            Ultrasonic obstacle avoidance and smart escape routines engaged. Manual controls are paused during autonomous roam.
+            Ultrasonic + Dual IR sensor fusion, directional evasion, and corner-escape routines engaged. Manual controls are paused.
           </p>
         </div>
 
@@ -945,6 +976,11 @@
         <input type="number" class="field-input" id="cfgObstacle" value="25">
       </div>
 
+      <div class="field-group" style="display:flex; align-items:center; justify-content:space-between; padding: 6px 0;">
+        <label class="field-label" style="margin:0;">MANUAL COLLISION GUARD (AUTO-BRAKE)</label>
+        <input type="checkbox" id="cfgGuard" checked style="width:20px; height:20px; accent-color: var(--cyan); cursor:pointer;">
+      </div>
+
       <div class="field-group" style="margin-top: 6px;">
         <button class="secondary-btn" onclick="calibrateBaseline()" style="background: rgba(6, 182, 212, 0.2); border: 1px solid var(--cyan); color: var(--cyan);">
           🎯 ZERO / CALIBRATE IN CLEAN AIR
@@ -966,6 +1002,9 @@
       gas: 120,
       peakGas: 120,
       distance: 50,
+      irLeft: false,
+      irRight: false,
+      collisionGuard: true,
       speed: 200,
       action: 'STOPPED',
       light: false,
@@ -1194,6 +1233,18 @@
         radarBar.style.background = 'var(--cyan)';
       }
 
+      // IR Left / Right Sensor Badges
+      const irLBadge = document.getElementById('irLeftBadge');
+      const irRBadge = document.getElementById('irRightBadge');
+      if (irLBadge) {
+        irLBadge.textContent = state.irLeft ? 'IR-L: BLOCKED' : 'IR-L: CLEAR';
+        irLBadge.classList.toggle('blocked', state.irLeft);
+      }
+      if (irRBadge) {
+        irRBadge.textContent = state.irRight ? 'IR-R: BLOCKED' : 'IR-R: CLEAR';
+        irRBadge.classList.toggle('blocked', state.irRight);
+      }
+
       // Vehicle Action Label
       document.getElementById('carMotionText').textContent = state.action || 'STOPPED';
       const btnLight = document.getElementById('btnLight');
@@ -1224,13 +1275,23 @@
         state.connected = true;
         state.gas = Number(d.gas) || 0;
         state.distance = Number(d.dist) || 0;
+        if (d.irL !== undefined) state.irLeft = Boolean(d.irL);
+        if (d.irR !== undefined) state.irRight = Boolean(d.irR);
+        if (d.guard !== undefined) state.collisionGuard = Boolean(d.guard);
         state.mode = d.mode || state.mode;
         state.action = d.action || state.action;
         if (d.light !== undefined) state.light = Boolean(d.light);
         if (d.speed) state.speed = d.speed;
 
         // Log point
-        const point = { time: new Date().toLocaleTimeString(), gas: state.gas, dist: state.distance, action: state.action };
+        const point = {
+          time: new Date().toLocaleTimeString(),
+          gas: state.gas,
+          dist: state.distance,
+          irL: state.irLeft ? 1 : 0,
+          irR: state.irRight ? 1 : 0,
+          action: state.action
+        };
         telemetryHistory.push(point);
         if (telemetryHistory.length > 500) telemetryHistory.shift();
 
@@ -1259,12 +1320,32 @@
       historyChartData.push(state.gas);
       historyChartData.shift();
 
-      telemetryHistory.push({ time: new Date().toLocaleTimeString(), gas: state.gas, dist: state.distance, action: state.action });
+      telemetryHistory.push({
+        time: new Date().toLocaleTimeString(),
+        gas: state.gas,
+        dist: state.distance,
+        irL: state.irLeft ? 1 : 0,
+        irR: state.irRight ? 1 : 0,
+        action: state.action
+      });
       if (telemetryHistory.length > 500) telemetryHistory.shift();
 
       if (state.mode === 'auto') {
         state.distance = Math.round(14 + Math.random() * 75);
-        state.action = state.distance < state.obstacleLimit ? 'AVOIDING OBSTACLE' : 'CRUISING FORWARD';
+        state.irLeft = Math.random() < 0.16;
+        state.irRight = Math.random() < 0.16;
+        if (state.distance < state.obstacleLimit || (state.irLeft && state.irRight)) {
+          state.action = 'AVOIDING FRONT';
+        } else if (state.irLeft) {
+          state.action = 'TURNING RIGHT';
+        } else if (state.irRight) {
+          state.action = 'TURNING LEFT';
+        } else {
+          state.action = 'CRUISING FORWARD';
+        }
+      } else {
+        state.irLeft = false;
+        state.irRight = false;
       }
     }
 
@@ -1349,9 +1430,9 @@
         alert('No telemetry collected yet.');
         return;
       }
-      let csv = 'Timestamp,Gas_PPM,Obstacle_Distance_CM,Car_State\n';
+      let csv = 'Timestamp,Gas_PPM,Obstacle_Distance_CM,IR_Left,IR_Right,Car_State\n';
       telemetryHistory.forEach(r => {
-        csv += `${r.time},${r.gas},${r.dist},"${r.action}"\n`;
+        csv += `${r.time},${r.gas},${r.dist},${r.irL ?? 0},${r.irR ?? 0},"${r.action}"\n`;
       });
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
@@ -1368,6 +1449,7 @@
       document.getElementById('cfgWarn').value = state.warnThreshold;
       document.getElementById('cfgDanger').value = state.dangerThreshold;
       document.getElementById('cfgObstacle').value = state.obstacleLimit;
+      document.getElementById('cfgGuard').checked = state.collisionGuard;
       document.getElementById('configModal').style.display = 'flex';
     }
 
@@ -1379,11 +1461,12 @@
       state.warnThreshold = Number(document.getElementById('cfgWarn').value) || 450;
       state.dangerThreshold = Number(document.getElementById('cfgDanger').value) || 650;
       state.obstacleLimit = Number(document.getElementById('cfgObstacle').value) || 25;
+      state.collisionGuard = document.getElementById('cfgGuard').checked;
       closeConfigModal();
       triggerHaptic(40);
       playTone(800, 'sine', 0.15);
       try {
-        await fetch(`/config?warn=${state.warnThreshold}&danger=${state.dangerThreshold}&obs=${state.obstacleLimit}`);
+        await fetch(`/config?warn=${state.warnThreshold}&danger=${state.dangerThreshold}&obs=${state.obstacleLimit}&guard=${state.collisionGuard ? 1 : 0}`);
       } catch (e) {}
       updateCockpit();
     }

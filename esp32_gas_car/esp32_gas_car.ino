@@ -35,6 +35,11 @@
 #define TRIG_PIN       5    // Ultrasonic Trigger
 #define ECHO_PIN       18   // Ultrasonic Echo
 
+// IR Obstacle Avoidance Modules (FC-51 / TCRT5000 / KY-032)
+#define IR_LEFT_PIN    19   // Front-Left IR Sensor OUT
+#define IR_RIGHT_PIN   21   // Front-Right IR Sensor OUT
+#define IR_ACTIVE_LOW  true // Most IR modules output LOW when an obstacle is detected
+
 // Gas Sensor (MQ-2 / MQ-135)
 #define GAS_ANALOG_PIN 34   // ADC1 Channel 6 (Input Only - Safe from Wi-Fi)
 
@@ -59,6 +64,7 @@ int gasWarningThreshold = 450;
 int gasDangerThreshold  = 650;
 int obstacleLimitCm     = 25;
 int gasCalibrationZeroOffset = 0; // Clean air baseline calibration offset
+bool collisionGuardEnabled = true; // Auto-brake in manual mode if obstacle detected
 
 // PWM Motor Settings
 const int PWM_FREQ = 1000;
@@ -90,6 +96,8 @@ enum AutoRoamState {
 };
 AutoRoamState roamState = ROAM_CRUISE_FORWARD;
 unsigned long roamStateTimer = 0;
+unsigned long roamReverseDuration = 350;
+unsigned long roamTurnDuration = 420;
 bool roamTurnRight = true;
 int consecutiveTurns = 0;
 unsigned long lastTurnTime = 0;
@@ -97,6 +105,8 @@ unsigned long lastTurnTime = 0;
 // Sensor Readings & Timing
 int gasRawValue = 0;
 float distanceCm = 0.0;
+bool irLeftObstacle = false;
+bool irRightObstacle = false;
 bool gasHazardDetected = false;
 unsigned long lastSensorReadTime = 0;
 unsigned long lastBuzzerToggleTime = 0;
@@ -199,8 +209,26 @@ float readUltrasonicDistance() {
   return (duration * 0.0343) / 2.0;
 }
 
+void readIrSensors() {
+  int leftRaw = digitalRead(IR_LEFT_PIN);
+  int rightRaw = digitalRead(IR_RIGHT_PIN);
+  if (IR_ACTIVE_LOW) {
+    irLeftObstacle = (leftRaw == LOW);
+    irRightObstacle = (rightRaw == LOW);
+  } else {
+    irLeftObstacle = (leftRaw == HIGH);
+    irRightObstacle = (rightRaw == HIGH);
+  }
+}
+
+bool isFrontObstacleBlocked() {
+  return (distanceCm > 0.5 && distanceCm <= obstacleLimitCm) || irLeftObstacle || irRightObstacle;
+}
+
 void updateSensors() {
   unsigned long now = millis();
+  readIrSensors(); // Instant digital check every loop
+
   if (now - lastSensorReadTime >= 70) { // Every 70ms
     lastSensorReadTime = now;
 
@@ -212,8 +240,11 @@ void updateSensors() {
     int rawCalculated = (gasSum / 4) / 4.095; // 0-1000 scale
     gasRawValue = max(0, rawCalculated - gasCalibrationZeroOffset);
 
-    // Read Ultrasonic Distance
-    distanceCm = readUltrasonicDistance();
+    // Read Ultrasonic Distance (filter out spurious 0.0 spikes)
+    float distReading = readUltrasonicDistance();
+    if (distReading > 0.5) {
+      distanceCm = distReading;
+    }
 
     // Hazard evaluation
     gasHazardDetected = (gasRawValue > gasDangerThreshold);
@@ -237,14 +268,18 @@ void updateSensors() {
 }
 
 // =============================================================================
-// 6. SMART AUTONOMOUS ROAMING ENGINE
+// 6. SMART AUTONOMOUS ROAMING ENGINE (ULTRASONIC + DUAL IR SENSOR FUSION)
 // =============================================================================
 void runAutonomousRoam() {
   unsigned long now = millis();
+  readIrSensors();
 
   switch (roamState) {
-    case ROAM_CRUISE_FORWARD:
-      if (distanceCm > obstacleLimitCm) {
+    case ROAM_CRUISE_FORWARD: {
+      bool frontUltraBlocked = (distanceCm > 0.5 && distanceCm <= obstacleLimitCm);
+      bool anyIrBlocked = (irLeftObstacle || irRightObstacle);
+
+      if (!frontUltraBlocked && !anyIrBlocked) {
         applyMotors(FORWARD, currentSpeed);
       } else {
         applyMotors(STOP, 0);
@@ -260,17 +295,46 @@ void runAutonomousRoam() {
         lastTurnTime = now;
       }
       break;
+    }
 
     case ROAM_OBSTACLE_CHECK:
       applyMotors(STOP, 0);
-      if (now - roamStateTimer > 100) {
+      if (now - roamStateTimer > 80) {
         // If trapped in a corner (> 2 fast turns in tight space), execute escape maneuver
         if (consecutiveTurns >= 3) {
           roamState = ROAM_ESCAPE_MANEUVER;
           consecutiveTurns = 0;
         } else {
           roamState = ROAM_REVERSING;
-          roamTurnRight = (random(0, 2) == 1);
+          bool frontUltraBlocked = (distanceCm > 0.5 && distanceCm <= obstacleLimitCm);
+
+          // Smart directional decision using Left/Right IR sensors
+          if (irLeftObstacle && !irRightObstacle && !frontUltraBlocked) {
+            // Side obstacle on left: brief reverse & turn right
+            roamTurnRight = true;
+            roamReverseDuration = 160;
+            roamTurnDuration = 340;
+          } else if (irRightObstacle && !irLeftObstacle && !frontUltraBlocked) {
+            // Side obstacle on right: brief reverse & turn left
+            roamTurnRight = false;
+            roamReverseDuration = 160;
+            roamTurnDuration = 340;
+          } else if (irLeftObstacle && !irRightObstacle) {
+            // Front + Left blocked: full reverse & turn toward clear right
+            roamTurnRight = true;
+            roamReverseDuration = 340;
+            roamTurnDuration = 430;
+          } else if (irRightObstacle && !irLeftObstacle) {
+            // Front + Right blocked: full reverse & turn toward clear left
+            roamTurnRight = false;
+            roamReverseDuration = 340;
+            roamTurnDuration = 430;
+          } else {
+            // Both IR or straight ultrasonic blocked: reverse & alternate turn direction
+            roamTurnRight = !roamTurnRight;
+            roamReverseDuration = 360;
+            roamTurnDuration = 450;
+          }
         }
         roamStateTimer = now;
       }
@@ -278,7 +342,7 @@ void runAutonomousRoam() {
 
     case ROAM_REVERSING:
       applyMotors(BACKWARD, currentSpeed);
-      if (now - roamStateTimer > 350) {
+      if (now - roamStateTimer > roamReverseDuration) {
         applyMotors(STOP, 0);
         roamState = ROAM_TURNING;
         roamStateTimer = now;
@@ -287,18 +351,18 @@ void runAutonomousRoam() {
 
     case ROAM_TURNING:
       applyMotors(roamTurnRight ? RIGHT : LEFT, currentSpeed);
-      if (now - roamStateTimer > 420) {
+      if (now - roamStateTimer > roamTurnDuration) {
         applyMotors(STOP, 0);
         roamState = ROAM_CRUISE_FORWARD;
       }
       break;
 
     case ROAM_ESCAPE_MANEUVER:
-      // Stuck escape sequence: Long reverse (700ms) then wide 180° spin (800ms)
+      // Stuck escape sequence: Long reverse (650ms) then wide 180° spin (800ms)
       if (now - roamStateTimer < 650) {
         applyMotors(BACKWARD, currentSpeed);
       } else if (now - roamStateTimer < 1450) {
-        applyMotors(RIGHT, currentSpeed);
+        applyMotors(roamTurnRight ? RIGHT : LEFT, currentSpeed);
       } else {
         applyMotors(STOP, 0);
         roamState = ROAM_CRUISE_FORWARD;
@@ -674,6 +738,33 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       background: var(--cyan);
       width: 50%;
       transition: width 0.25s ease, background 0.25s ease;
+    }
+
+    .ir-indicators {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .ir-badge {
+      font-size: 0.65rem;
+      font-weight: 800;
+      text-align: center;
+      padding: 3px 6px;
+      border-radius: 6px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      color: var(--success);
+      letter-spacing: 0.4px;
+      transition: all 0.2s ease;
+    }
+
+    .ir-badge.blocked {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: var(--danger);
+      color: #fca5a5;
+      box-shadow: var(--danger-glow);
     }
 
     /* Mode Switcher Tabs */
@@ -1126,6 +1217,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             <div class="bar-shell">
               <div class="bar-core" id="radarBar"></div>
             </div>
+            <div class="ir-indicators">
+              <div class="ir-badge" id="irLeftBadge">IR-L: CLEAR</div>
+              <div class="ir-badge" id="irRightBadge">IR-R: CLEAR</div>
+            </div>
           </div>
 
           <div class="radar-card">
@@ -1163,7 +1258,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <div class="roam-panel" id="roamPanel">
           <strong>🛰️ AUTONOMOUS ROAMING ACTIVE</strong>
           <p style="margin-top: 4px; font-size: 0.75rem; opacity: 0.85;">
-            Ultrasonic obstacle avoidance and smart escape routines engaged. Manual controls are paused during autonomous roam.
+            Ultrasonic + Dual IR sensor fusion, directional evasion, and corner-escape routines engaged. Manual controls are paused.
           </p>
         </div>
 
@@ -1258,6 +1353,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <input type="number" class="field-input" id="cfgObstacle" value="25">
       </div>
 
+      <div class="field-group" style="display:flex; align-items:center; justify-content:space-between; padding: 6px 0;">
+        <label class="field-label" style="margin:0;">MANUAL COLLISION GUARD (AUTO-BRAKE)</label>
+        <input type="checkbox" id="cfgGuard" checked style="width:20px; height:20px; accent-color: var(--cyan); cursor:pointer;">
+      </div>
+
       <div class="field-group" style="margin-top: 6px;">
         <button class="secondary-btn" onclick="calibrateBaseline()" style="background: rgba(6, 182, 212, 0.2); border: 1px solid var(--cyan); color: var(--cyan);">
           🎯 ZERO / CALIBRATE IN CLEAN AIR
@@ -1279,6 +1379,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       gas: 120,
       peakGas: 120,
       distance: 50,
+      irLeft: false,
+      irRight: false,
+      collisionGuard: true,
       speed: 200,
       action: 'STOPPED',
       light: false,
@@ -1507,6 +1610,18 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         radarBar.style.background = 'var(--cyan)';
       }
 
+      // IR Left / Right Sensor Badges
+      const irLBadge = document.getElementById('irLeftBadge');
+      const irRBadge = document.getElementById('irRightBadge');
+      if (irLBadge) {
+        irLBadge.textContent = state.irLeft ? 'IR-L: BLOCKED' : 'IR-L: CLEAR';
+        irLBadge.classList.toggle('blocked', state.irLeft);
+      }
+      if (irRBadge) {
+        irRBadge.textContent = state.irRight ? 'IR-R: BLOCKED' : 'IR-R: CLEAR';
+        irRBadge.classList.toggle('blocked', state.irRight);
+      }
+
       // Vehicle Action Label
       document.getElementById('carMotionText').textContent = state.action || 'STOPPED';
       const btnLight = document.getElementById('btnLight');
@@ -1537,13 +1652,23 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         state.connected = true;
         state.gas = Number(d.gas) || 0;
         state.distance = Number(d.dist) || 0;
+        if (d.irL !== undefined) state.irLeft = Boolean(d.irL);
+        if (d.irR !== undefined) state.irRight = Boolean(d.irR);
+        if (d.guard !== undefined) state.collisionGuard = Boolean(d.guard);
         state.mode = d.mode || state.mode;
         state.action = d.action || state.action;
         if (d.light !== undefined) state.light = Boolean(d.light);
         if (d.speed) state.speed = d.speed;
 
         // Log point
-        const point = { time: new Date().toLocaleTimeString(), gas: state.gas, dist: state.distance, action: state.action };
+        const point = {
+          time: new Date().toLocaleTimeString(),
+          gas: state.gas,
+          dist: state.distance,
+          irL: state.irLeft ? 1 : 0,
+          irR: state.irRight ? 1 : 0,
+          action: state.action
+        };
         telemetryHistory.push(point);
         if (telemetryHistory.length > 500) telemetryHistory.shift();
 
@@ -1572,12 +1697,32 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       historyChartData.push(state.gas);
       historyChartData.shift();
 
-      telemetryHistory.push({ time: new Date().toLocaleTimeString(), gas: state.gas, dist: state.distance, action: state.action });
+      telemetryHistory.push({
+        time: new Date().toLocaleTimeString(),
+        gas: state.gas,
+        dist: state.distance,
+        irL: state.irLeft ? 1 : 0,
+        irR: state.irRight ? 1 : 0,
+        action: state.action
+      });
       if (telemetryHistory.length > 500) telemetryHistory.shift();
 
       if (state.mode === 'auto') {
         state.distance = Math.round(14 + Math.random() * 75);
-        state.action = state.distance < state.obstacleLimit ? 'AVOIDING OBSTACLE' : 'CRUISING FORWARD';
+        state.irLeft = Math.random() < 0.16;
+        state.irRight = Math.random() < 0.16;
+        if (state.distance < state.obstacleLimit || (state.irLeft && state.irRight)) {
+          state.action = 'AVOIDING FRONT';
+        } else if (state.irLeft) {
+          state.action = 'TURNING RIGHT';
+        } else if (state.irRight) {
+          state.action = 'TURNING LEFT';
+        } else {
+          state.action = 'CRUISING FORWARD';
+        }
+      } else {
+        state.irLeft = false;
+        state.irRight = false;
       }
     }
 
@@ -1662,9 +1807,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         alert('No telemetry collected yet.');
         return;
       }
-      let csv = 'Timestamp,Gas_PPM,Obstacle_Distance_CM,Car_State\n';
+      let csv = 'Timestamp,Gas_PPM,Obstacle_Distance_CM,IR_Left,IR_Right,Car_State\n';
       telemetryHistory.forEach(r => {
-        csv += `${r.time},${r.gas},${r.dist},"${r.action}"\n`;
+        csv += `${r.time},${r.gas},${r.dist},${r.irL ?? 0},${r.irR ?? 0},"${r.action}"\n`;
       });
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
@@ -1681,6 +1826,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       document.getElementById('cfgWarn').value = state.warnThreshold;
       document.getElementById('cfgDanger').value = state.dangerThreshold;
       document.getElementById('cfgObstacle').value = state.obstacleLimit;
+      document.getElementById('cfgGuard').checked = state.collisionGuard;
       document.getElementById('configModal').style.display = 'flex';
     }
 
@@ -1692,11 +1838,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       state.warnThreshold = Number(document.getElementById('cfgWarn').value) || 450;
       state.dangerThreshold = Number(document.getElementById('cfgDanger').value) || 650;
       state.obstacleLimit = Number(document.getElementById('cfgObstacle').value) || 25;
+      state.collisionGuard = document.getElementById('cfgGuard').checked;
       closeConfigModal();
       triggerHaptic(40);
       playTone(800, 'sine', 0.15);
       try {
-        await fetch(`/config?warn=${state.warnThreshold}&danger=${state.dangerThreshold}&obs=${state.obstacleLimit}`);
+        await fetch(`/config?warn=${state.warnThreshold}&danger=${state.dangerThreshold}&obs=${state.obstacleLimit}&guard=${state.collisionGuard ? 1 : 0}`);
       } catch (e) {}
       updateCockpit();
     }
@@ -1742,7 +1889,6 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   </script>
 </body>
 </html>
-
 )rawliteral";
 
 // =============================================================================
@@ -1763,6 +1909,11 @@ void handleMove() {
   if (server.hasArg("dir")) {
     String dirStr = server.arg("dir");
     char d = dirStr.charAt(0);
+    if (d == 'F' && collisionGuardEnabled && isFrontObstacleBlocked()) {
+      applyMotors(STOP, 0);
+      server.send(200, "application/json", "{\"status\":\"obstacle_blocked\"}");
+      return;
+    }
     switch (d) {
       case 'F': applyMotors(FORWARD, currentSpeed); break;
       case 'B': applyMotors(BACKWARD, currentSpeed); break;
@@ -1825,6 +1976,7 @@ void handleConfig() {
   if (server.hasArg("warn")) gasWarningThreshold = server.arg("warn").toInt();
   if (server.hasArg("danger")) gasDangerThreshold = server.arg("danger").toInt();
   if (server.hasArg("obs")) obstacleLimitCm = server.arg("obs").toInt();
+  if (server.hasArg("guard")) collisionGuardEnabled = (server.arg("guard") == "1" || server.arg("guard") == "true");
   server.send(200, "application/json", "{\"status\":\"configured\"}");
 }
 
@@ -1847,6 +1999,9 @@ void handleData() {
   String json = "{";
   json += "\"gas\":" + String(gasRawValue) + ",";
   json += "\"dist\":" + String(distanceCm, 1) + ",";
+  json += "\"irL\":" + String(irLeftObstacle ? "true" : "false") + ",";
+  json += "\"irR\":" + String(irRightObstacle ? "true" : "false") + ",";
+  json += "\"guard\":" + String(collisionGuardEnabled ? "true" : "false") + ",";
   json += "\"mode\":\"" + String(currentMode == MODE_AUTO ? "auto" : "manual") + "\",";
   json += "\"action\":\"" + String(getCarActionString()) + "\",";
   json += "\"speed\":" + String(currentSpeed) + ",";
@@ -1874,6 +2029,8 @@ void setup() {
   pinMode(IN4_PIN, OUTPUT);
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
+  pinMode(IR_LEFT_PIN, INPUT_PULLUP);
+  pinMode(IR_RIGHT_PIN, INPUT_PULLUP);
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(HEADLIGHT_PIN, OUTPUT);
   pinMode(STATUS_LED, OUTPUT);
@@ -1944,5 +2101,7 @@ void loop() {
 
   if (currentMode == MODE_AUTO) {
     runAutonomousRoam();
+  } else if (collisionGuardEnabled && currentDir == FORWARD && isFrontObstacleBlocked()) {
+    applyMotors(STOP, 0);
   }
 }
